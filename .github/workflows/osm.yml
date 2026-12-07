@@ -1,4 +1,4 @@
-name: LIGHT Geofabrik download test
+name: LIGHT Europe download and coverage test
 
 # Branch-only smoke test. No publishing job or write token.
 on:
@@ -19,12 +19,12 @@ jobs:
     name: OSM ${{ matrix.region }}
     if: ${{ github.ref == 'refs/heads/dot/light-osm-download-test' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 275
+    timeout-minutes: 300
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 1
       matrix:
-        region: [russia, asia]
+        region: [europe]
     steps:
       - name: Platz schaffen
         run: |
@@ -33,6 +33,8 @@ jobs:
           sudo mkdir -p "$DIR/osm" && sudo chown "$USER" "$DIR/osm"
           echo "WORK=$DIR/osm" >> "$GITHUB_ENV"
           df -h / /mnt || true
+      - name: Osmium installieren
+        run: sudo apt-get update -q && sudo apt-get install -y -q osmium-tool
       - name: Herunterladen und Pruefsumme kontrollieren
         shell: bash
         run: |
@@ -72,3 +74,22 @@ jobs:
           checksum=$(curl -fsSL "${metadata_flags[@]}" -A "$UA" "$URL.md5")
           printf '%s\n' "$checksum" | awk -v f="$PBF" '{print $1"  "f}' | md5sum -c -
           ls -la "$WORK/region.osm.pbf"
+      - name: Stichprobe Madeira und Rheintal
+        shell: bash
+        run: |
+          osmium tags-filter -R -f opl "$WORK/region.osm.pbf" n/tourism=viewpoint |
+            awk '
+              {
+                x = y = 999
+                for (i = 2; i <= NF; i++) {
+                  if ($i ~ /^x-?[0-9]/) x = substr($i, 2) + 0
+                  if ($i ~ /^y-?[0-9]/) y = substr($i, 2) + 0
+                }
+                if (x >= -17.32 && x <= -16.64 && y >= 32.60 && y <= 32.90) madeira++
+                if (x >= 7.55 && x <= 8.00 && y >= 49.96 && y <= 50.35) rheintal++
+              }
+              END {
+                printf "Madeira: %d OSM viewpoint nodes\n", madeira
+                printf "Rheintal: %d OSM viewpoint nodes\n", rheintal
+                exit !(madeira > 0 && rheintal > 0)
+              }'
