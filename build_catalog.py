@@ -272,16 +272,18 @@ def assemble_osm(osm_dir, previous_dir, out_dir, partial=False):
     if not parts:
         sys.exit("Keine OSM-Daten")
     os.makedirs(out_dir, exist_ok=True)
+    protected_cells = set()
     if partial:
         counts = dict(previous_manifest(previous_dir)["cells"])
-        for name, count in list(counts.items()):
-            if name in parts or not count:
-                continue
+        if not counts:
+            sys.exit("Kein vorheriger Katalog; kein Teil-Update moglich")
+        protected_cells = {name for name, count in counts.items() if count}
+        for name in sorted(protected_cells):
             source = os.path.join(previous_dir, f"{name}.bin")
-            if os.path.exists(source):
+            if not os.path.isfile(source) or not os.path.getsize(source):
+                sys.exit(f"Vorherige Kachel fehlt oder ist leer: {name}")
+            if name not in parts:
                 shutil.copyfile(source, os.path.join(out_dir, f"{name}.bin"))
-            else:
-                del counts[name]
     else:
         counts = dict.fromkeys(all_cells(), 0)
     reused = 0
@@ -292,7 +294,15 @@ def assemble_osm(osm_dir, previous_dir, out_dir, partial=False):
                 for spot in json.load(handle):
                     spots[spot_key(spot)] = spot  # Regionen ueberlappen am Rand
         # Hoehen aus dem letzten Katalog, solange der Ort nicht gewandert ist.
-        former = {spot_key(s): s for s in (previous_spots(previous_dir, name) or {}).get("spots", [])}
+        if partial and name in protected_cells:
+            # Nicht still Daten verlieren, wenn eine aktualisierte Altkachel beschaedigt ist.
+            payload = read_cell_file(os.path.join(previous_dir, f"{name}.bin"))
+            previous_entries = payload["spots"]
+            if len(previous_entries) != counts[name]:
+                sys.exit(f"Spot-Anzahl der vorherigen Kachel stimmt nicht: {name}")
+        else:
+            previous_entries = (previous_spots(previous_dir, name) or {}).get("spots", [])
+        former = {spot_key(s): s for s in previous_entries}
         for key, spot in spots.items():
             old = former.get(key)
             if old and "h" in old and same_place(old, spot) and not stale_standpoint(old):
@@ -309,13 +319,18 @@ def assemble_osm(osm_dir, previous_dir, out_dir, partial=False):
         counts[name] = len(spots)
     log(f"Hoehen uebernommen: {reused}")
     today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-    write_manifest(out_dir, counts, f"{today} (teilweise)" if partial else today)
+    write_manifest(out_dir, counts, f"{today} (teilweise)" if partial else today,
+                   protected_cells=protected_cells)
 
 
-def write_manifest(out_dir, counts, osm_date):
-    # Ein Release traegt hoechstens 1000 Dateien. Darueber fallen die Zellen
-    # mit den wenigsten Spots aus dem Manifest; dort fragt die App Overpass.
-    with_spots = sorted((n for n, c in counts.items() if c), key=lambda n: -counts[n])
+def write_manifest(out_dir, counts, osm_date, protected_cells=()):
+    # Ein Release traegt hoechstens 1000 Dateien. Beim Teil-Update bleiben
+    # bereits veroeffentlichte Kacheln vor neu gefuellten Kacheln erhalten.
+    protected_cells = set(protected_cells)
+    if len(protected_cells) > MAX_RELEASE_ASSETS - 1:
+        sys.exit("Vorheriger Katalog passt nicht ins Release; kein Teil-Update moglich")
+    with_spots = sorted((n for n, c in counts.items() if c),
+                        key=lambda n: (n not in protected_cells, -counts[n]))
     for name in with_spots[MAX_RELEASE_ASSETS - 1:]:
         log(f"  {name}: {counts[name]} Spots, kein Platz im Release")
         del counts[name]
@@ -861,6 +876,39 @@ def selftest():
         assert part["cells"]["c22_37"] == 4 and part["osm"].endswith("(teilweise)")
         assert part["cells"][cell_name(*cell_of(32.65, -16.85))] == 1
         assert os.path.exists(os.path.join(tmp, "rel4", cell_name(*cell_of(32.65, -16.85)) + ".bin"))
+
+        # Ist das Release voll, darf eine neue Zelle keine Altkachel verdraengen.
+        prev_cells = {name for name, count in manifest["cells"].items() if count}
+        extra_cell = cell_name(*cell_of(-25.0, -120.0))
+        assert extra_cell not in prev_cells
+        with open(os.path.join(tmp, "osm2", "a", extra_cell + ".json"), "w") as handle:
+            json.dump([{"t": "node", "i": 200 + i, "a": -25.0, "o": -120.0,
+                        "g": {"tourism": "viewpoint"}} for i in range(10)], handle)
+        MAX_RELEASE_ASSETS = len(prev_cells) + 1
+        assemble_osm(os.path.join(tmp, "osm2"), os.path.join(tmp, "rel"),
+                     os.path.join(tmp, "rel5"), partial=True)
+        with open(os.path.join(tmp, "rel5", "manifest.json")) as handle:
+            retained = json.load(handle)["cells"]
+        assert {name for name, count in retained.items() if count} == prev_cells
+        for name in prev_cells - {"c22_37"}:
+            with open(os.path.join(tmp, "rel", name + ".bin"), "rb") as old, \
+                 open(os.path.join(tmp, "rel5", name + ".bin"), "rb") as new:
+                assert old.read() == new.read()
+        retained_spots = read_cell_file(os.path.join(tmp, "rel5", "c22_37.bin"))["spots"]
+        assert {spot_key(s) for s in retained_spots} == {"node/1", "way/2", "relation/5", "node/99"}
+
+        # Fehlende Altdaten verhindern ein Teil-Update statt Daten zu loeschen.
+        missing = sorted(prev_cells - {"c22_37"})[0]
+        os.remove(os.path.join(tmp, "rel", missing + ".bin"))
+        try:
+            assemble_osm(os.path.join(tmp, "osm2"), os.path.join(tmp, "rel"),
+                         os.path.join(tmp, "rel6"), partial=True)
+        except SystemExit as exc:
+            assert missing in str(exc)
+        else:
+            raise AssertionError("Fehlende Altkachel wurde ignoriert")
+        shutil.copyfile(os.path.join(tmp, "rel5", missing + ".bin"),
+                        os.path.join(tmp, "rel", missing + ".bin"))
 
         # Zu viele Zellen fuers Release: die kleinsten fliegen raus.
         MAX_RELEASE_ASSETS = 3
