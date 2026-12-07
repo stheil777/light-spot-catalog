@@ -1,29 +1,13 @@
 name: Spot-Katalog aus OSM
 
-# Einmal die Woche die ganze Welt aus den OSM-Komplettdaten von Geofabrik:
-# je Kontinent herunterladen, mit osmium auf die Spot-Arten filtern, in
-# 5-Grad-Zellen schneiden. Danach ist jede Zelle der Welt im Katalog.
-# Hoehen kommen aus dem letzten Katalog; fehlende traegt build.yml taeglich nach.
-# Overpass wird dafuer nicht mehr gefragt: die Server schafften am Tag nur
-# rund 40 Zellen (504, Timeouts, 429).
-#
-# Faellt eine Region aus, wird nichts veroeffentlicht (sonst fehlten an ihren
-# Raendern Spots). Dann: "Re-run failed jobs".
-# Von Hand geht auch ein Teil, z. B. regions = ["europe"]: dann behaelt der
-# Rest der Welt den letzten Stand.
+# Woechentlich (oder manuell): nur Europa von Geofabrik aktualisieren.
+# Das Teil-Update uebernimmt die vorhandenen Kacheln ausserhalb Europas
+# und behaelt bisherige Spots auch in ueberlappenden Randkacheln.
+# Ohne erfolgreichen Download oder vorhandenen Katalog kein Release.
 on:
   schedule:
     - cron: "17 1 * * 0"
   workflow_dispatch:
-    inputs:
-      regions:
-        description: 'Nur diese Regionen, z. B. ["europe"]; leer = ganze Welt'
-        required: false
-        default: ""
-      from_run:
-        description: 'Regionen nicht neu laden, sondern aus diesem Lauf nehmen (Run-ID)'
-        required: false
-        default: ""
 
 permissions:
   contents: read
@@ -36,15 +20,11 @@ concurrency:
 jobs:
   region:
     name: OSM ${{ matrix.region }}
-    if: ${{ !inputs.from_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
     strategy:
-      fail-fast: false
-      # Drei gleichzeitig: Geofabrik wird von Freiwilligen betrieben.
-      max-parallel: 3
       matrix:
-        region: ${{ fromJSON(inputs.regions || '["europe", "asia", "north-america", "africa", "south-america", "russia", "australia-oceania", "central-america", "antarctica"]') }}
+        region: [europe]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -64,19 +44,40 @@ jobs:
       - name: Herunterladen
         run: |
           UA="LIGHT-SpotCatalog/1.0 (+https://github.com/stheil777/light-spot-catalog)"
-          # "latest" leitet auf die Datei mit Datum weiter. Die feste Datei
-          # holen: am 01.10.2026 kam waehrend des Downloads eine neue heraus,
-          # und die Pruefsumme zu "latest" gab 404.
-          URL=$(curl -fsSIL --retry 5 -A "$UA" -o /dev/null -w '%{url_effective}' \
+          metadata_flags=(--connect-timeout 15 --max-time 45
+            --retry 5 --retry-connrefused --retry-max-time 120)
+          URL=$(curl -fsSIL "${metadata_flags[@]}" -A "$UA" -o /dev/null -w '%{url_effective}' \
             "https://download.geofabrik.de/${{ matrix.region }}-latest.osm.pbf")
           echo "$URL"
-          # Haengt die Verbindung (unter 2 MB/s fuer 2 Minuten), neu verbinden und
-          # weiterladen. Am 01.10.2026 krochen Asien und Nordamerika mit 1 MB/s
-          # in die 5-Stunden-Grenze, Europa kam mit 58 MB/s in 10 Minuten.
-          curl -fsSL --retry 20 --retry-all-errors -C - --speed-limit 2000000 --speed-time 120 \
-            -A "$UA" -o "$WORK/region.osm.pbf" "$URL" \
-            -w "%{size_download} Bytes in %{time_total} s (%{speed_download} B/s)\n"
-          curl -fsSL --retry 5 -A "$UA" "$URL.md5" | awk -v f="$WORK/region.osm.pbf" '{print $1"  "f}' | md5sum -c -
+          PBF="$WORK/region.osm.pbf"
+          deadline=$((SECONDS + 255 * 60))
+          for attempt in {1..6}; do
+            remaining=$((deadline - SECONDS))
+            if (( remaining <= 0 )); then
+              echo "Download-Zeitbudget aufgebraucht" >&2
+              exit 28
+            fi
+            if http=$(curl -fsSL --connect-timeout 20 --max-time "$remaining" \
+                -C - --speed-limit 131072 --speed-time 180 \
+                -A "$UA" -o "$PBF" -w '%{http_code}' "$URL"); then
+              break
+            else
+              rc=$?
+            fi
+            case "$rc:$http" in
+              6:*|7:*|16:*|18:*|28:*|35:*|52:*|55:*|56:*|92:*|22:408|22:429|22:500|22:502|22:503|22:504)
+                ;;
+              *) exit "$rc" ;;
+            esac
+            pause=$((attempt * 15))
+            if (( attempt == 6 || SECONDS + pause >= deadline )); then
+              exit "$rc"
+            fi
+            echo "Downloadversuch $attempt fehlgeschlagen (curl $rc, HTTP $http); weiter in ${pause}s" >&2
+            sleep "$pause"
+          done
+          checksum=$(curl -fsSL "${metadata_flags[@]}" -A "$UA" "$URL.md5")
+          printf '%s\n' "$checksum" | awk -v f="$PBF" '{print $1"  "f}' | md5sum -c -
           ls -la "$WORK/region.osm.pbf"
       - name: Filtern und schneiden
         run: |
@@ -101,7 +102,7 @@ jobs:
   release:
     name: Veroeffentlichen
     needs: region
-    if: ${{ !cancelled() && (needs.region.result == 'success' || inputs.from_run) }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.region.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -117,14 +118,11 @@ jobs:
           path: osm
           pattern: osm-*
           merge-multiple: true
-          run-id: ${{ inputs.from_run || github.run_id }}
-          github-token: ${{ github.token }}
       - name: Letzten Katalog holen (fuer die Hoehen)
         run: ./fetch_previous.sh
       - name: Zusammensetzen
         run: |
-          python build_catalog.py --assemble-osm osm --previous previous --out release \
-            ${{ inputs.regions && '--partial' || '' }}
+          python build_catalog.py --assemble-osm osm --previous previous --out release --partial
       - name: Veroeffentlichen
         env:
           GH_TOKEN: ${{ github.token }}
