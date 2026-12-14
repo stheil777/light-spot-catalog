@@ -51,6 +51,14 @@ ROWS = (LAT_MAX - LAT_MIN) // CELL_DEGREES
 COLS = 360 // CELL_DEGREES
 FORMAT_VERSION = 1
 MAX_RELEASE_ASSETS = 1000
+# Die Regionen von osm.yml. Jede traegt im Manifest ihren eigenen OSM-Stand
+# ("osmRegions"): Seit 15.11.2026 liefert Geofabrik einigen Regionen nur noch
+# unter 1 MB/s, und ein einziges Datum fuer alle liess das fuenf Wochen lang
+# niemanden merken.
+OSM_REGIONS = ["europe", "asia", "north-america", "africa", "south-america", "russia",
+               "australia-oceania", "central-america", "antarctica"]
+# Aelter als das, und der Status schlaegt Alarm (eigenes Issue, per Mail).
+REGION_MAX_AGE_DAYS = 30
 
 USER_AGENT = "LIGHT-SpotCatalog/1.0 (+https://github.com/stheil777/light-spot-catalog)"
 
@@ -271,6 +279,16 @@ def assemble_osm(osm_dir, previous_dir, out_dir, partial=False):
                 parts.setdefault(file[:-5], []).append(os.path.join(root, file))
     if not parts:
         sys.exit("Keine OSM-Daten")
+    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    # Fehlt eine Region (Download gescheitert), wird trotzdem veroeffentlicht:
+    # ihre Zellen behalten den letzten Stand, statt dass alle anderen
+    # Regionen mit ihr warten.
+    fetched = {d for d in os.listdir(osm_dir)
+               if d in OSM_REGIONS and os.path.isdir(os.path.join(osm_dir, d))}
+    if fetched and not fetched.issuperset(OSM_REGIONS):
+        partial = True
+    regions = region_dates(previous_manifest(previous_dir))
+    regions.update(dict.fromkeys(fetched, today))
     os.makedirs(out_dir, exist_ok=True)
     if partial:
         counts = dict(previous_manifest(previous_dir)["cells"])
@@ -308,11 +326,48 @@ def assemble_osm(osm_dir, previous_dir, out_dir, partial=False):
                         {"v": FORMAT_VERSION, "cell": name, "spots": list(spots.values())})
         counts[name] = len(spots)
     log(f"Hoehen uebernommen: {reused}")
-    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-    write_manifest(out_dir, counts, f"{today} (teilweise)" if partial else today)
+    write_manifest(out_dir, counts, f"{today} (teilweise)" if partial else today, regions)
 
 
-def write_manifest(out_dir, counts, osm_date):
+def region_dates(manifest):
+    """OSM-Stand je Region. Kataloge von vor dem 14.12.2026 kennen nur ein
+    Datum fuer alle, das gilt dann fuer jede Region."""
+    regions = dict(manifest.get("osmRegions") or {})
+    fallback = (manifest.get("osm") or "")[:10]
+    for region in OSM_REGIONS:
+        if not regions.get(region) and fallback:
+            regions[region] = fallback
+    return {r: regions[r] for r in OSM_REGIONS if regions.get(r)}
+
+
+def stale_regions(manifest, now=None):
+    now = now or datetime.datetime.now(datetime.timezone.utc).date()
+    stale = []
+    for region, date in region_dates(manifest).items():
+        try:
+            age = (now - datetime.date.fromisoformat(date[:10])).days
+        except ValueError:
+            continue
+        if age > REGION_MAX_AGE_DAYS:
+            stale.append(f"{region} ({date[:10]})")
+    return stale
+
+
+def region_order(manifest_path, requested=""):
+    """Reihenfolge fuer osm.yml: der aelteste Stand zuerst. Geofabrik bremst
+    offenbar, wer schon viel geladen hat; so kommt jede Woche eine andere
+    Region frisch an die Reihe."""
+    try:
+        with open(manifest_path) as handle:
+            manifest = json.load(handle)
+    except (OSError, ValueError):
+        manifest = {}
+    regions = json.loads(requested) if requested.strip() else OSM_REGIONS
+    dates = region_dates(manifest)
+    return sorted(regions, key=lambda r: dates.get(r, ""))
+
+
+def write_manifest(out_dir, counts, osm_date, regions=None):
     # Ein Release traegt hoechstens 1000 Dateien. Darueber fallen die Zellen
     # mit den wenigsten Spots aus dem Manifest; dort fragt die App Overpass.
     with_spots = sorted((n for n, c in counts.items() if c), key=lambda n: -counts[n])
@@ -327,6 +382,7 @@ def write_manifest(out_dir, counts, osm_date):
         "latMin": LAT_MIN,
         "latMax": LAT_MAX,
         "osm": osm_date,
+        "osmRegions": regions or {},
         "cells": dict(sorted(counts.items())),
     }
     with open(os.path.join(out_dir, "manifest.json"), "w") as handle:
@@ -757,7 +813,7 @@ def assemble(bands_dir, previous_dir, out_dir):
         else:
             # Ohne Datei raus aus dem Manifest: die App fragt dort Overpass.
             del counts[name]
-    write_manifest(out_dir, counts, old.get("osm", ""))
+    write_manifest(out_dir, counts, old.get("osm", ""), region_dates(old))
 
 
 def status(release_dir, failed_bands=""):
@@ -786,7 +842,11 @@ def status(release_dir, failed_bands=""):
     if missing:
         lines.append(f"- Nicht im Katalog (App fragt dort Overpass): {len(missing)} Zellen")
     if failed_bands:
-        lines.append(f"- Ausgefallen: {failed_bands} (deren Hoehen kommen morgen)")
+        lines.append(f"- Ausgefallen: {failed_bands} (behalten den letzten Stand)")
+    # "- ALARM:" liest publish.sh und oeffnet dafuer ein eigenes Issue.
+    stale = stale_regions(manifest)
+    if stale:
+        lines.append(f"- ALARM: OSM-Daten aelter als {REGION_MAX_AGE_DAYS} Tage: {', '.join(stale)}")
     print("\n".join(lines))
 
 
@@ -859,6 +919,33 @@ def selftest():
         with open(os.path.join(tmp, "rel4", "manifest.json")) as handle:
             part = json.load(handle)
         assert part["cells"]["c22_37"] == 4 and part["osm"].endswith("(teilweise)")
+
+        # Eine bekannte Region fehlt: automatisch Teil-Lauf, jede Region mit eigenem Stand.
+        os.makedirs(os.path.join(tmp, "osm3", "europe"))
+        with open(os.path.join(tmp, "osm3", "europe", "c22_37.json"), "w") as handle:
+            json.dump([{"t": "node", "i": 98, "a": 50.6, "o": 7.6, "g": {"tourism": "viewpoint"}}], handle)
+        with open(os.path.join(tmp, "rel", "manifest.json")) as handle:
+            old = json.load(handle)
+        old["osm"], old["osmRegions"] = "2026-11-08", {}
+        os.makedirs(os.path.join(tmp, "rel5"))
+        for name in os.listdir(os.path.join(tmp, "rel")):
+            shutil.copyfile(os.path.join(tmp, "rel", name), os.path.join(tmp, "rel5", name))
+        with open(os.path.join(tmp, "rel5", "manifest.json"), "w") as handle:
+            json.dump(old, handle)
+        assemble_osm(os.path.join(tmp, "osm3"), os.path.join(tmp, "rel5"), os.path.join(tmp, "rel6"))
+        with open(os.path.join(tmp, "rel6", "manifest.json")) as handle:
+            mixed = json.load(handle)
+        assert mixed["osm"].endswith("(teilweise)")
+        assert mixed["osmRegions"]["asia"] == "2026-11-08" and mixed["osmRegions"]["europe"] != "2026-11-08"
+        assert mixed["cells"][cell_name(*cell_of(32.65, -16.85))] == 1  # nicht geholte Zelle bleibt
+        assert stale_regions(mixed, datetime.date(2026, 12, 14))[0] == "asia (2026-11-08)"
+        assert "europe" not in " ".join(stale_regions(mixed, datetime.date(2026, 12, 14)))
+        assert not stale_regions({"osm": "2026-12-01"}, datetime.date(2026, 12, 14))
+        with open(os.path.join(tmp, "order.json"), "w") as handle:
+            json.dump(mixed, handle)
+        order = region_order(os.path.join(tmp, "order.json"))
+        assert order[-1] == "europe" and len(order) == len(OSM_REGIONS)
+        assert region_order(os.path.join(tmp, "fehlt.json"), '["europe"]') == ["europe"]
         assert part["cells"][cell_name(*cell_of(32.65, -16.85))] == 1
         assert os.path.exists(os.path.join(tmp, "rel4", cell_name(*cell_of(32.65, -16.85)) + ".bin"))
 
@@ -905,6 +992,8 @@ def main():
     parser.add_argument("--status", help="Release-Ordner: Stand als Markdown ausgeben")
     parser.add_argument("--failed-bands", default="")
     parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--region-order", nargs="+", metavar=("MANIFEST", "REGIONEN"),
+                        help="Regionen fuer osm.yml als JSON, aeltester OSM-Stand zuerst")
     parser.add_argument("--height-budget", type=int, default=1_000_000,
                         help="Mapterhorn-Kacheln je Band und Lauf (Notbremse)")
     parser.add_argument("--time-budget", type=int, default=290,
@@ -919,6 +1008,8 @@ def main():
         split_osm(args.split_osm, args.out)
     elif args.assemble_osm:
         assemble_osm(args.assemble_osm, args.previous, args.out, args.partial)
+    elif args.region_order:
+        print(json.dumps(region_order(*args.region_order)))
     elif args.status:
         status(args.status, args.failed_bands)
     elif args.assemble:

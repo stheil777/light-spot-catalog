@@ -7,8 +7,13 @@ name: Spot-Katalog aus OSM
 # Overpass wird dafuer nicht mehr gefragt: die Server schafften am Tag nur
 # rund 40 Zellen (504, Timeouts, 429).
 #
-# Faellt eine Region aus, wird nichts veroeffentlicht (sonst fehlten an ihren
-# Raendern Spots). Dann: "Re-run failed jobs".
+# Faellt eine Region aus, wird trotzdem veroeffentlicht: ihre Zellen und die
+# Spots an ihren Raendern bleiben wie im letzten Katalog (Teil-Lauf). Jede
+# Region traegt ihren eigenen OSM-Stand im Manifest; ist einer aelter als
+# 30 Tage, oeffnet publish.sh das Issue "Katalog braucht Hilfe".
+# Bis 13.12.2026 blockierte eine ausgefallene Region alles: seit 15.11. bremst
+# Geofabrik einige Regionen auf unter 1 MB/s, und fuenf Wochen lang kam
+# weltweit kein neuer Stand.
 # Von Hand geht auch ein Teil, z. B. regions = ["europe"]: dann behaelt der
 # Rest der Welt den letzten Stand.
 on:
@@ -34,8 +39,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    name: Reihenfolge
+    if: ${{ !inputs.from_run }}
+    runs-on: ubuntu-latest
+    outputs:
+      regions: ${{ steps.order.outputs.regions }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: order
+        # Aeltester Stand zuerst: Geofabrik lieferte am 13.12.2026 zwei der ersten
+        # drei Regionen 143 MB/s, allen anderen unter 1 MB/s.
+        env:
+          REQUESTED: ${{ inputs.regions }}
+        run: |
+          curl -fsSL --retry 5 -o manifest.json \
+            "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/manifest.json" \
+            || echo '{}' > manifest.json
+          ORDER=$(python3 build_catalog.py --region-order manifest.json "$REQUESTED")
+          echo "$ORDER"
+          echo "regions=$ORDER" >> "$GITHUB_OUTPUT"
+
   region:
     name: OSM ${{ matrix.region }}
+    needs: plan
     if: ${{ !inputs.from_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
@@ -44,7 +71,7 @@ jobs:
       # Drei gleichzeitig: Geofabrik wird von Freiwilligen betrieben.
       max-parallel: 3
       matrix:
-        region: ${{ fromJSON(inputs.regions || '["europe", "asia", "north-america", "africa", "south-america", "russia", "australia-oceania", "central-america", "antarctica"]') }}
+        region: ${{ fromJSON(needs.plan.outputs.regions) }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -73,7 +100,12 @@ jobs:
           # Haengt die Verbindung (unter 2 MB/s fuer 2 Minuten), neu verbinden und
           # weiterladen. Am 01.10.2026 krochen Asien und Nordamerika mit 1 MB/s
           # in die 5-Stunden-Grenze, Europa kam mit 58 MB/s in 10 Minuten.
-          curl -fsSL --retry 20 --retry-all-errors -C - --speed-limit 2000000 --speed-time 120 \
+          # Nur drei Versuche: bremst Geofabrik die Region, kommt sie in der
+          # Job-Grenze ohnehin nicht an (16 GB bei 0,9 MB/s sind 5 Stunden).
+          # Bis 13.12.2026 waren es 20 Versuche, 2,5 Stunden je Region umsonst,
+          # auf Kosten eines Servers, den Freiwillige betreiben. Die Region
+          # behaelt ihren letzten Stand und kommt naechste Woche zuerst dran.
+          curl -fsSL --retry 3 --retry-all-errors -C - --speed-limit 2000000 --speed-time 120 \
             -A "$UA" -o "$WORK/region.osm.pbf" "$URL" \
             -w "%{size_download} Bytes in %{time_total} s (%{speed_download} B/s)\n"
           curl -fsSL --retry 5 -A "$UA" "$URL.md5" | awk -v f="$WORK/region.osm.pbf" '{print $1"  "f}' | md5sum -c -
@@ -100,8 +132,10 @@ jobs:
 
   release:
     name: Veroeffentlichen
-    needs: region
-    if: ${{ !cancelled() && (needs.region.result == 'success' || inputs.from_run) }}
+    needs: [plan, region]
+    # Auch wenn eine Region ausfaellt (siehe oben). Ohne eine einzige geholte
+    # Region bricht der Zusammenbau mit "Keine OSM-Daten" ab.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -128,4 +162,7 @@ jobs:
       - name: Veroeffentlichen
         env:
           GH_TOKEN: ${{ github.token }}
-        run: ./publish.sh
+        run: |
+          FAILED=$(gh run view ${{ github.run_id }} --repo "$GITHUB_REPOSITORY" --json jobs \
+            --jq '[.jobs[] | select(.name | startswith("OSM ")) | select(.conclusion != "success") | .name | ltrimstr("OSM ")] | join(", ")')
+          ./publish.sh "$FAILED"
